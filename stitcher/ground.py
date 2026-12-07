@@ -28,8 +28,9 @@ class OracleUnavailable(RuntimeError):
 
 
 class SerenaOracle:
-    def __init__(self, project_path, serena_cmd=None):
+    def __init__(self, project_path, serena_cmd=None, settle_s=1.0):
         self.project = str(project_path)
+        self.settle_s = settle_s
         self.cmd = serena_cmd or [
             "uvx", "--from", "serena-agent", "serena", "start-mcp-server",
             "--transport", "stdio", "--project", self.project,
@@ -57,7 +58,8 @@ class SerenaOracle:
             raise OracleUnavailable(
                 f"grounding oracle did not complete the MCP handshake: {hello!r}")
         self._notify("notifications/initialized")
-        time.sleep(1)
+        if self.settle_s > 0:
+            time.sleep(self.settle_s)
         return self
 
     def __exit__(self, *a):
@@ -110,48 +112,114 @@ class SerenaOracle:
         return None
 
     def referencing(self, name_path, relative_path):
-        """find_referencing_symbols → list of caller name_paths + the guard text around each ref."""
+        """find_referencing_symbols → list of caller name_paths + guard text, or None on oracle tool error."""
         out = self.call("find_referencing_symbols",
                         {"name_path": name_path, "relative_path": relative_path})
-        refs = []
-        if not out:
-            return refs
+        if out is None:
+            return None
+        txt = out.strip()
+        if not txt:
+            return None
         try:
-            data = json.loads(out)
+            data = json.loads(txt)
         except Exception:
-            return refs
+            return None
+        if not isinstance(data, dict):
+            return None
+        refs = []
         for _file, kinds in data.items():
+            if not isinstance(kinds, dict):
+                continue
             for _kind, entries in kinds.items():
+                if not isinstance(entries, list):
+                    continue
                 for e in entries:
-                    refs.append({"caller": e.get("name_path"),
-                                 "context": e.get("content_around_reference", "")})
+                    if isinstance(e, dict):
+                        refs.append({"caller": e.get("name_path"),
+                                     "context": e.get("content_around_reference", "")})
         return refs
 
 
-def ground_edges(project_path, edges):
-    """For each edge with a src_symbol, attach {resolves: bool, callers, guard_hints}.
+def _extract_sites(edge):
+    """Return [(symbol, rel_file, framework_entry), ...] for Python symbols groundable via LSP."""
+    if edge.get("grounding_sites"):
+        return [(g["symbol"], g["file"], g.get("framework_entry") or "") for g in edge["grounding_sites"]
+                if g.get("symbol") and g.get("file") and str(g["file"]).endswith(".py")
+                and g["symbol"] not in ("<module>", "service-registry")]
+    sym = edge.get("src_symbol")
+    rel = edge.get("src_file_in_project")
+    if sym and rel and str(rel).endswith(".py") and sym not in ("<module>", "service-registry"):
+        return [(sym, rel, "")]
+    py_files = []
+    for cs in edge.get("call_sites") or []:
+        fp = str(cs).rsplit(":", 1)[0]
+        if fp.endswith(".py") and fp not in py_files:
+            py_files.append(fp)
+    syms = [s for s in (edge.get("symbols") or []) if s and s not in ("<module>", "service-registry")]
+    return [(s, f, "") for s in syms for f in py_files]
+
+
+def _resolve_repo_root(project_root: Path, rel_file: str) -> tuple[Path, str]:
+    """If rel_file sits inside a child git repo under project_root, scope the LSP oracle to that repo."""
+    parts = Path(rel_file).parts
+    if len(parts) >= 2:
+        cand = project_root / parts[0]
+        if (cand / ".git").exists():
+            return cand, str(Path(*parts[1:]))
+    return project_root, rel_file
+
+
+def ground_edges(project_path, edges, oracle_factory=None):
+    """For each edge with Python symbol site(s), attach {resolves: bool, callers, guard_hints}.
     guard_hints = flag names seen in the caller context (the dispatcher-level condition)."""
     import re
+    proj = Path(project_path)
+    factory = oracle_factory or (lambda p: SerenaOracle(p))
+
+    by_repo: dict[Path, list[tuple[str, str, str]]] = {}
+    edge_sites: dict[str, list[tuple[Path, str, str, str]]] = {}
+    for e in edges:
+        sites = _extract_sites(e)
+        if not sites:
+            continue
+        eid = e["id"]
+        edge_sites[eid] = []
+        for sym, rel, fw in sites:
+            rroot, sub_rel = _resolve_repo_root(proj, rel)
+            edge_sites[eid].append((rroot, sym, sub_rel, fw))
+            if not fw:
+                by_repo.setdefault(rroot, []).append((eid, sym, sub_rel))
+
+    probe_cache: dict[tuple[Path, str, str], list | None] = {}
+    for rroot, reqs in by_repo.items():
+        with factory(rroot) as s:
+            for _eid, sym, sub_rel in reqs:
+                key = (rroot, sym, sub_rel)
+                if key not in probe_cache:
+                    probe_cache[key] = s.referencing(sym, sub_rel)
+
     facts = {}
-    with SerenaOracle(project_path) as s:
-        for e in edges:
-            sym = e.get("src_symbol")
-            rel = e.get("src_file_in_project")  # path relative to the project root
-            if not sym or not rel:
-                continue
-            refs = s.referencing(sym, rel)
-            flags = set()
-            for r in refs:
-                # Attribute only the guard IMMEDIATELY governing this reference: find the
-                # referenced line (Serena marks it with '>') and the nearest preceding `if <flag>:`.
-                lines = r["context"].split("\n")
-                ref_i = next((i for i, l in enumerate(lines) if l.strip().startswith(">")), len(lines) - 1)
-                for l in reversed(lines[:ref_i + 1]):
-                    mm = re.search(r"\bif\b.*?\b(use_[a-z_]+|[A-Z_]+_TARGET)\b", l)
-                    if mm:
-                        flags.add(mm.group(1)); break
-            facts[e["id"]] = {"resolves": bool(refs), "callers": [r["caller"] for r in refs],
-                              "guard_hints": sorted(flags)}
+    for eid, quads in edge_sites.items():
+        fw_entries = [fw for _r, _s, _sr, fw in quads if fw]
+        lsp_results = [probe_cache[(rroot, sym, sub_rel)] for rroot, sym, sub_rel, fw in quads if not fw]
+        valid = [r for r in lsp_results if r is not None]
+        if not valid and not fw_entries:
+            continue
+        all_refs = [ref for r in valid for ref in r]
+        flags = set()
+        for r in all_refs:
+            lines = r["context"].split("\n")
+            ref_i = next((i for i, l in enumerate(lines) if l.strip().startswith(">")), len(lines) - 1)
+            for l in reversed(lines[:ref_i + 1]):
+                mm = re.search(r"\bif\b.*?\b(use_[a-z_]+|[A-Z_]+_TARGET)\b", l)
+                if mm:
+                    flags.add(mm.group(1)); break
+        callers = [r["caller"] for r in all_refs] + fw_entries
+        facts[eid] = {
+            "resolves": bool(all_refs or fw_entries),
+            "callers": callers,
+            "guard_hints": sorted(flags),
+        }
     return facts
 
 

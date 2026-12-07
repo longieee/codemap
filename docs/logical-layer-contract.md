@@ -99,6 +99,9 @@ C6.3 Identifier-resolved JS edges are capped at `med` confidence (see the precis
 `derive._scan_js_http`). Only a whole literal URL earns `high`.
 C6.4 One candidate per call site: a multi-line call must not be emitted once per line of the
 matching window.
+C6.5 JS/TS test directories (`__tests__`, `tests`, `test`, `specs`, `spec`) and `*.spec.{js,ts}` /
+`*.test.{js,ts}` files MUST be skipped during call-site extraction, matching Python's `tests`/`test`
+exclusion, so unit-test mock paths do not surface as runtime cross-service edges.
 
 ## C7 — The grounding gate
 
@@ -111,6 +114,13 @@ not the same as failed; dropping un-attempted edges would destroy recall.
 C7.4 `ground.py` MUST raise `OracleUnavailable` when the oracle cannot start or does not complete
 its handshake, and MUST write `_meta.ok = false` so a consumer that ignores exit codes still cannot
 read the file as a successful pass.
+C7.5 `ground.ground_edges(project_path, logical_edges)` MUST accept `derive.dedup()`'s
+`logical_edges` directly (pairing Python symbols with their call-site files, mapping dunder
+constructors like `__init__` to their enclosing class name, and marking framework-registered route /
+tool / task handlers such as `@router.get(...)` as `resolves: true`), resolve per-repo git roots
+beneath a multi-repo `project_path` so parent `.gitignore` rules do not blind the LSP oracle, and
+treat non-JSON tool-error strings from the oracle as unattempted (`None`, omitted from `facts`)
+rather than zero references (`resolves: false`).
 
 Rationale: before this gate, `resolves` was computed and read by nothing, and `--grounding` was
 optional with a `{}` default — so "every edge was grounded" and "grounding never ran" were the same

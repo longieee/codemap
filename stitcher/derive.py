@@ -398,6 +398,25 @@ class Deriver:
                         flags |= set(FLAG_RE.findall(unparse(cur.test)))
                 return flags
 
+            PURE_DECORATORS = {
+                "staticmethod", "classmethod", "property", "abstractmethod", "overload",
+                "lru_cache", "cache", "cached_property", "asynccontextmanager", "contextmanager",
+            }
+
+            def ground_meta(func, cls):
+                if not func:
+                    return None, None
+                gsym = cls.name if (cls and func.name.startswith("__") and func.name.endswith("__")) else func.name
+                fw_dec = None
+                for dec in getattr(func, "decorator_list", ()) or ():
+                    target = dec.func if isinstance(dec, ast.Call) else dec
+                    dname = attr_chain(target) if isinstance(target, (ast.Attribute, ast.Name)) else ""
+                    leaf = dname.rsplit(".", 1)[-1]
+                    if dname and leaf not in PURE_DECORATORS and ("." in dname or leaf in ("route", "tool", "task", "command")):
+                        fw_dec = f"@{dname}"
+                        break
+                return gsym, fw_dec
+
             for node in ast.walk(tree):
                 if not isinstance(node, ast.Call):
                     continue
@@ -406,8 +425,11 @@ class Deriver:
                 # redis / data-store client ctor
                 if chain.endswith("redis.Redis") or chain == "Redis":
                     func = enclosing_func(node)
+                    cls = enclosing_class(node)
+                    gsym, fw_dec = ground_meta(func, cls)
                     self.add(kind="data-store", src_repo=repo_name,
                              src_symbol=(func.name if func else "<module>"),
+                             ground_symbol=gsym, framework_entry=fw_dec,
                              src_file=str(py.relative_to(self.workspace)), src_line=node.lineno,
                              target_service="Redis", target_endpoint="(tcp)",
                              condition=None, confidence="high",
@@ -445,6 +467,7 @@ class Deriver:
 
                 func = enclosing_func(node)
                 cls = enclosing_class(node)
+                gsym, fw_dec = ground_meta(func, cls)
                 lit = self.literal_url_assigns(func) if func else {}
                 cfgv = self.config_var_assigns(func) if func else {}
 
@@ -482,6 +505,7 @@ class Deriver:
                     # see that an outbound call exists here and go read the one file.
                     self.add(kind="dynamic", src_repo=repo_name,
                              src_symbol=(func.name if func else "<module>"),
+                             ground_symbol=gsym, framework_entry=fw_dec,
                              src_file=str(py.relative_to(self.workspace)), src_line=node.lineno,
                              target_service="(dynamic)", target_endpoint=path or "(var)",
                              resolved_via="unresolved", condition=None, confidence="low",
@@ -501,6 +525,7 @@ class Deriver:
                     cond = " AND ".join([c for c in (flag_cond, attr_cond) if c]) or None
                     self.add(kind="http-call", src_repo=repo_name,
                              src_symbol=(func.name if func else "<module>"),
+                             ground_symbol=gsym, framework_entry=fw_dec,
                              src_file=str(py.relative_to(self.workspace)), src_line=node.lineno,
                              target_service=svc, target_endpoint=endpoint or "(var)",
                              resolved_via=via, condition=cond, confidence=conf,
@@ -510,15 +535,17 @@ class Deriver:
     # ── js data-plane (regex) + config fan-out ────────────────────────────────
     def scan_js(self, repo_name, repo_path):
         for js in list(repo_path.rglob("*.js")) + list(repo_path.rglob("*.ts")):
-            if any(s in js.parts for s in ("node_modules", "dist", "build", ".min")):
+            if any(s in js.parts for s in ("node_modules", "dist", "build", ".min", "__tests__", "tests", "test", "specs", "spec")):
+                continue
+            if js.name.endswith((".spec.js", ".test.js", ".spec.ts", ".test.ts")):
                 continue
             try:
                 lines = js.read_text().splitlines()
             except Exception:
                 continue
-            # utility/config/test files are weaker provenance than the shared production client module
-            aux = any(p in ("config", "scripts", "script", "bin", "__tests__", "test", "tests", "examples")
-                      for p in js.parts) or js.name.endswith((".spec.js", ".test.js", ".spec.ts", ".test.ts"))
+            # utility/config/script files are weaker provenance than the shared production client module
+            aux = any(p in ("config", "scripts", "script", "bin", "examples")
+                      for p in js.parts)
             for i, line in enumerate(lines, 1):
                 if re.search(r"new Redis(\.Cluster)?\(", line):
                     # The bare constructor is a coarse site; a behavior-config line (below) is more precise.
@@ -731,6 +758,10 @@ def dedup(cands):
         if c.get("condition"):
             L["conditions"].add(c["condition"])
         L["symbols"].add(c["src_symbol"]); L["confidences"].add(c["confidence"])
+        gs = c.get("ground_symbol") or c.get("src_symbol")
+        if c.get("lang", "python") == "python" and str(c.get("src_file", "")).endswith(".py") \
+                and gs not in (None, "", "<module>", "service-registry"):
+            L.setdefault("_gsites", set()).add((gs, c["src_file"], c.get("framework_entry") or ""))
         # freshness + the unresolved-endpoint expression survive the merge to subsystem grain
         L.setdefault("extracted_from", c.get("extracted_from"))
         if c.get("endpoint_expr") and not L.get("endpoint_expr"):
@@ -754,6 +785,11 @@ def dedup(cands):
         for k in ("unresolved_exprs", "langs"):
             if k in L:
                 L[k] = sorted(L[k])
+        if "_gsites" in L:
+            L["grounding_sites"] = [
+                {"symbol": sym, "file": fp, **({"framework_entry": fw} if fw else {})}
+                for sym, fp, fw in sorted(L.pop("_gsites"))
+            ]
         L["n_call_sites"] = len(L["call_sites"])
         out.append(L)
     return out

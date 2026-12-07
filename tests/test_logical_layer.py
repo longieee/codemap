@@ -399,6 +399,20 @@ def test_c6_url_shape_gate_rejects_a_non_url_argument():
                          % [(c["src_file"], c["src_line"], c["kind"]) for c in bad])
 
 
+def test_c6_5_js_test_and_spec_files_are_excluded():
+    """C6.5: *.spec.ts / *.test.js / specs/ / __tests__/ files must not emit runtime candidates."""
+    with tempfile.TemporaryDirectory() as tmp:
+        cfg = build_workspace(tmp)
+        ws = pathlib.Path(tmp)
+        spec_dir = ws / "repo-beta" / "specs"
+        spec_dir.mkdir(parents=True)
+        (spec_dir / "interceptor.spec.ts").write_text('axios.get("/mock/only/spec");\n')
+        (ws / "repo-beta" / "src" / "client.test.js").write_text('fetch("https://delta.example.com/mock");\n')
+        raw, _ = derive_fixture(cfg)
+        leaked = [c["src_file"] for c in raw if "spec" in c["src_file"] or ".test." in c["src_file"]]
+        assert not leaked, "C6.5: JS test/spec files leaked into runtime candidates: %r" % leaked
+
+
 # =========================================================================== #
 # C7 -- the grounding gate                                                    #
 # =========================================================================== #
@@ -476,6 +490,73 @@ def test_c7_4_oracle_unavailable_is_a_named_error():
     except Exception as e:                                   # noqa: BLE001
         raise AssertionError("C7.4: expected OracleUnavailable, got %r" % (e,))
     raise AssertionError("C7.4: a missing oracle binary did not raise")
+
+
+def test_c7_5_ground_edges_consumes_dedup_edges_per_repo_and_separates_errors():
+    """C7.5: ground_edges grounds derive.dedup() output per child git repo and treats tool errors as unattempted."""
+    with tempfile.TemporaryDirectory() as tmp:
+        cfg = build_workspace(tmp)
+        ws = pathlib.Path(tmp)
+        (ws / "repo-alpha" / ".git").mkdir()
+        (ws / "repo-alpha" / "src" / "routes.py").write_text(
+            "import httpx, redis\n"
+            "class CacheStore:\n"
+            "    def __init__(self):\n"
+            "        self.r = redis.Redis(host='localhost')\n"
+            "@router.get('/callback')\n"
+            "async def oauth_cb():\n"
+            "    async with httpx.AsyncClient() as client:\n"
+            "        return await client.get('https://gamma.example.com/userinfo')\n"
+        )
+        _, logical = derive_fixture(cfg)
+        stub = ws / "fake-serena.py"
+        stub.write_text(
+            "#!/usr/bin/env python3\n"
+            "import json, sys\n"
+            "proj = sys.argv[sys.argv.index('--project') + 1] if '--project' in sys.argv else ''\n"
+            "for line in sys.stdin:\n"
+            "    m = json.loads(line)\n"
+            "    if m.get('method') == 'initialize':\n"
+            "        print(json.dumps({'jsonrpc': '2.0', 'id': m['id'], 'result': {'capabilities': {}}})); sys.stdout.flush()\n"
+            "    elif m.get('method') == 'tools/call':\n"
+            "        args = m['params']['arguments']\n"
+            "        sym, rel = args['name_path'], args['relative_path']\n"
+            "        if not proj.endswith('repo-alpha'):\n"
+            "            txt = 'Error executing tool: path is ignored'\n"
+            "        elif sym in ('rung4', '__init__', 'oauth_cb'):\n"
+            "            txt = '{}'\n"
+            "        elif sym == 'rung1':\n"
+            "            txt = 'Error executing tool: indexing timeout'\n"
+            "        else:\n"
+            "            txt = json.dumps({'src/app.py': {'Function': [{'name_path': 'main', 'content_around_reference': 'if use_beta:\\n> ' + sym + '()'}]}})\n"
+            "        print(json.dumps({'jsonrpc': '2.0', 'id': m['id'], 'result': {'content': [{'type': 'text', 'text': txt}]}})); sys.stdout.flush()\n"
+        )
+        stub.chmod(0o755)
+        facts = ground.ground_edges(
+            ws,
+            logical,
+            oracle_factory=lambda p: ground.SerenaOracle(p, serena_cmd=[sys.executable, str(stub), "--project", str(p)], settle_s=0.0),
+        )
+        by_sym = {e["symbols"][0]: e["id"] for e in logical if e["src_repo"] == "alpha" and len(e["symbols"]) == 1}
+        # Resolved Python symbol (`send`) -> grounded True + dispatcher guard_hints captured
+        send_id = by_sym["send"]
+        assert send_id in facts and facts[send_id]["resolves"] is True, "C7.5: live Python edge was not grounded: %r" % facts
+        assert "use_beta" in facts[send_id]["guard_hints"], "C7.5: guard_hints missing: %r" % facts[send_id]
+        # Dunder `__init__` grounds via enclosing class `CacheStore`, NOT `__init__` (which stub returns `{}` for!)
+        init_id = by_sym["__init__"]
+        assert init_id in facts and facts[init_id]["resolves"] is True, "C7.5: __init__ must ground via enclosing class: %r" % facts
+        # Framework route `@router.get(...)` (`oauth_cb`) resolves True via decorator registration even with 0 Python callers
+        cb_id = by_sym["oauth_cb"]
+        assert cb_id in facts and facts[cb_id]["resolves"] is True, "C7.5: @router.get handler must resolve True: %r" % facts
+        # Zero-reference Python symbol (`rung4`) -> resolves False (dead code)
+        dead_id = by_sym["rung4"]
+        assert dead_id in facts and facts[dead_id]["resolves"] is False, "C7.5: 0-ref dead code must resolve False: %r" % facts
+        # Tool-error symbol (`rung1`) -> omitted from facts (unattempted, NOT false dead-code drop!)
+        err_id = by_sym["rung1"]
+        assert err_id not in facts, "C7.5: oracle tool error must remain unattempted, not resolves=False: %r" % facts.get(err_id)
+        # JS file-stem edges -> omitted from LSP symbol facts (kept unattempted)
+        js_ids = [e["id"] for e in logical if e["src_repo"] == "beta"]
+        assert all(jid not in facts for jid in js_ids), "C7.5: JS file-stem pseudo-symbols must not be probed as Python symbols"
 
 
 # =========================================================================== #
