@@ -568,3 +568,7 @@ hop count is still asserted per-question on traversal questions, and the stalene
 is now checkable rather than aspirational — `extracted_from` carries repo + commit sha + timestamp on
 204 of 208 served edges (§6.6). A replacement for the retired half should be a bar on the*
 resolved *class (§8.6), not on hops; it is not yet set.*
+
+Open post-M4 engineering follow-ups (retired-edge pruning in `write_door.py`, `tree-sitter` JS/TS
+AST parsing, intra-service browser-route filtering, staleness health checks, and `fmg` store/MCP
+ergonomics) are tracked in [`docs/improvement-backlog.md`](docs/improvement-backlog.md).
