@@ -122,6 +122,39 @@ def test_reextraction_refreshes_freshness_instead_of_duplicating_the_edge():
         assert "1 refreshed" in out.stderr or "refreshed" in out.stderr
 
 
+def test_reextraction_refreshes_machine_fields_while_preserving_curator_fields():
+    """Refreshing extracted_from without refreshing provenance/grounded/resolved value stamps a
+    fresh SHA onto stale line numbers and (unset:var.*) placeholders."""
+    with tempfile.TemporaryDirectory() as d:
+        v, cfg, _t = make_vault(d)
+        old_e = good_edge(
+            type="deploy-env",
+            via="BACKEND_URL",
+            value="(unset:var.backend_url)",
+            grounded=False,
+            provenance="gateway-repo/main.tf:100",
+            curator_note="reviewed",
+        )
+        assert run_door(cfg, write_patches(d, {"Gateway": [old_e]}), "--apply").returncode == 0
+        newer = dict(NOW, sha="d" * 40, at="2026-12-07T00:00:00+00:00")
+        new_e = good_edge(
+            type="deploy-env",
+            via="BACKEND_URL",
+            value="https://backend.example.com",
+            name_basis=["tfvars"],
+            grounded=True,
+            provenance="gateway-repo/main.tf:142",
+            extracted_from=newer,
+        )
+        assert run_door(cfg, write_patches(d, {"Gateway": [new_e]}), "--apply").returncode == 0
+        fm, _ = fmparse.parse_page((pathlib.Path(v) / "services" / "gateway.md").read_text(encoding="utf-8"))
+        e = fm["cross_service"][0]
+        assert e["provenance"] == "gateway-repo/main.tf:142", e
+        assert e["value"] == "https://backend.example.com", e
+        assert e["grounded"] is True, e
+        assert e.get("curator_note") == "reviewed", "curator field absent from incoming patch must be kept"
+
+
 def test_a_genuinely_new_edge_is_added_not_merged():
     with tempfile.TemporaryDirectory() as d:
         v, cfg, _t = make_vault(d)

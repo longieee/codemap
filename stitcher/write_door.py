@@ -206,25 +206,36 @@ def edge_key(e):
     return (tgt_norm, e.get("type"), e.get("endpoint"))
 
 
+MACHINE_FIELDS = {
+    FRESHNESS_KEY, "provenance", "grounded", "confidence", "value", "name_basis",
+    "name_sources", "collections", "access", "owner", "owner_basis", "unresolved_exprs",
+    "endpoint_expr", "schedule", "role", "via", "source", "store", "langs",
+}
+
+
 def merge_edge(old, new):
     """Merge `new` into an existing `old` edge, in place, preserving field order.
 
-    Freshness: the incoming `extracted_from` wins (it is the newer extraction).
-    Any other field present on the incoming edge and absent on the stored one is
-    added; a stored field the incoming edge lacks is KEPT (curators may have
-    annotated it, and losing that silently is the failure mode this door exists
-    to prevent).
+    Freshness + machine-derived fields (`provenance`, `grounded`, `value`, `collections`, …):
+    when `new` carries a non-empty value, it overwrites `old` so a refreshed `extracted_from` SHA
+    never sits beside a stale line number, `(unset:var.*)` placeholder, or prior `grounded` flag.
+    A field absent from `new` (including curator annotations or omitted datastore attributes) is
+    KEPT on `old`.
     """
     changed = False
     for k, v in new.items():
-        if k == FRESHNESS_KEY:
-            if old.get(k) != v and v:
+        if v in (None, "", [], {}):
+            continue
+        if k in MACHINE_FIELDS:
+            if k == "value" and isinstance(v, str) and v.startswith("(unset:") \
+                    and isinstance(old.get(k), str) and old[k] and not old[k].startswith("(unset:"):
+                continue
+            if old.get(k) != v:
                 old[k] = v
                 changed = True
         elif k not in old or old[k] in (None, "", [], {}):
-            if v not in (None, "", [], {}):
-                old[k] = v
-                changed = True
+            old[k] = v
+            changed = True
     return changed
 
 
